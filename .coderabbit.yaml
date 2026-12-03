@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit config: https://docs.coderabbit.ai/reference/configuration
+# Settings not set here fall back to the ngrok org's CodeRabbit settings.
+# Project conventions for reviews come from AGENTS.md / CLAUDE.md.
+inheritance: true
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: true
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!flake.lock"
+  path_instructions:
+    - path: "ngrok/**/*.rs"
+      instructions: >-
+        The `ngrok` crate is a public SDK that follows semver, and the
+        JavaScript, Python and Java SDKs bind to it. Flag breaking changes to
+        public API, `unwrap`/`expect`/panics in library code, and blocking
+        calls inside async code.
+    - path: "muxado/**/*.rs"
+      instructions: >-
+        Stream multiplexing used by the tunnel protocol. Focus on
+        session/stream concurrency, deadlocks, flow-control window
+        accounting, bounds checks when parsing frames, and panics in
+        library code.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Check for least-privilege `permissions:`, no untrusted input or
+        secrets interpolated into `run:` scripts, and that new or changed
+        actions are pinned through .github/workflows/actions.lock.
