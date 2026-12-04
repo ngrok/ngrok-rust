@@ -25,17 +25,33 @@ jobs:
     # GitHub's 6h default. This job-level cap is the backstop that keeps a hang
     # to a few minutes.
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install stable Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      # We don't actually have sccache installed here (yet), but it still
-      # benefits from the cargo cache.
+      - uses: $/.github/actions/nix-dev-env
       - uses: $/.github/actions/rust-cache
       - name: cargo test
         env:
           NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-        run: cargo test --features=paid-tests,long-tests --workspace --all-targets
+        run: cargo llvm-cov nextest --profile ci --features=paid-tests,long-tests --workspace --all-targets --lcov --output-path lcov.info
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          files: ./lcov.info
+          disable_search: true
+          flags: online
+          name: online
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          report_type: test_results
+          files: ./target/nextest/ci/junit.xml
+          disable_search: true
+          flags: online
+          name: online

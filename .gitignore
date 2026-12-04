@@ -3,3 +3,4 @@
 .direnv
 /.vscode
 *.swp
+lcov.info
