@@ -6,6 +6,10 @@ jobs:
   ci:
     name: Run CI
     uses: ./.github/workflows/ci.yml
+    # ci.yml's test job needs id-token for the Codecov upload.
+    permissions:
+      contents: read
+      id-token: write
     secrets:
       NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
 

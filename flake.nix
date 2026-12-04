@@ -30,6 +30,7 @@
           "rustc"
           "rustfmt"
           "rust-analyzer"
+          "llvm-tools-preview" # for cargo-llvm-cov
         ];
         fix-n-fmt = pkgs.writeShellScriptBin "fix-n-fmt" ''
           set -euf -o pipefail
@@ -108,6 +109,9 @@
             fix-n-fmt
             setup-hooks
             cargo-udeps
+            cargo-llvm-cov
+            cargo-nextest
+            openssl # the online tests link libssl (reqwest)
             semver-checks
             extract-version
           ] ++ lib.optionals stdenv.isDarwin [
