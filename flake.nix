@@ -101,8 +101,6 @@
         devShell = pkgs.mkShell {
           CHALK_OVERFLOW_DEPTH = 3000;
           CHALK_SOLVER_MAX_SIZE = 1500;
-          OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
           RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache";
           buildInputs = with pkgs; [
             toolchain
@@ -111,7 +109,6 @@
             cargo-udeps
             cargo-llvm-cov
             cargo-nextest
-            openssl # the online tests link libssl (reqwest)
             semver-checks
             extract-version
           ] ++ lib.optionals stdenv.isDarwin [
