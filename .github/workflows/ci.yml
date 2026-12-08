@@ -75,7 +75,15 @@ jobs:
       - name: cargo test
         env:
           NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-        run: cargo llvm-cov nextest --profile ci --workspace --all-targets --lcov --output-path lcov.info
+        # --no-report: cargo-llvm-cov skips the report when a test fails, so
+        # the next step writes it. --no-report also skips its usual clean, and
+        # rust-cache restores target/, so clean first.
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov nextest --no-report --profile ci --workspace --all-targets
+      - name: Generate coverage report
+        if: ${{ !cancelled() }}
+        run: cargo llvm-cov report --lcov --output-path lcov.info
       # Upload even when tests fail, so failures reach Test Analytics.
       - name: Upload coverage to Codecov
         if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
