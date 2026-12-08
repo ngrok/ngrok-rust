@@ -30,6 +30,7 @@
           "rustc"
           "rustfmt"
           "rust-analyzer"
+          "llvm-tools-preview" # for cargo-llvm-cov
         ];
         fix-n-fmt = pkgs.writeShellScriptBin "fix-n-fmt" ''
           set -euf -o pipefail
@@ -100,14 +101,14 @@
         devShell = pkgs.mkShell {
           CHALK_OVERFLOW_DEPTH = 3000;
           CHALK_SOLVER_MAX_SIZE = 1500;
-          OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
           RUSTC_WRAPPER="${pkgs.sccache}/bin/sccache";
           buildInputs = with pkgs; [
             toolchain
             fix-n-fmt
             setup-hooks
             cargo-udeps
+            cargo-llvm-cov
+            cargo-nextest
             semver-checks
             extract-version
           ] ++ lib.optionals stdenv.isDarwin [

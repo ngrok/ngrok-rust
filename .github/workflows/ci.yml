@@ -65,6 +65,9 @@ jobs:
     name: Test Nix
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # Codecov upload via OIDC
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/nix-dev-env
@@ -72,7 +75,35 @@ jobs:
       - name: cargo test
         env:
           NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-        run: cargo test --workspace --all-targets
+        # --no-report: cargo-llvm-cov skips the report when a test fails, so
+        # the next step writes it. --no-report also skips its usual clean, and
+        # rust-cache restores target/, so clean first.
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov nextest --no-report --profile ci --workspace --all-targets
+      - name: Generate coverage report
+        if: ${{ !cancelled() }}
+        run: cargo llvm-cov report --lcov --output-path lcov.info
+      # Upload even when tests fail, so failures reach Test Analytics.
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          files: ./lcov.info
+          disable_search: true
+          flags: offline
+          name: offline
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
+        uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          report_type: test_results
+          files: ./target/nextest/ci/junit.xml
+          disable_search: true
+          flags: offline
+          name: offline
 
 
   test-win:

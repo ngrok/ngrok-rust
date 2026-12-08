@@ -1,0 +1,27 @@
+# Docs: https://docs.codecov.com/docs/codecov-yaml
+# Flags: offline (ci.yml), online (online-tests.yml; the full suite, so offline is a subset).
+
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+flag_management:
+  default_rules:
+    carryforward: false
+  individual_flags:
+    # Show the last online result on PRs without an online upload (forks, Dependabot).
+    - name: online
+      carryforward: true
+
+comment:
+  layout: "diff, flags, files"
+
+ignore:
+  - "ngrok/src/online_tests.rs"
+  - "**/examples/**"
+  - "**/*_test.rs"

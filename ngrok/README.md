@@ -5,6 +5,7 @@
 [![MIT licensed][mit-badge]][mit-url]
 [![Apache-2.0 licensed][apache-badge]][apache-url]
 [![Continuous integration][ci-badge]][ci-url]
+[![codecov][codecov-badge]][codecov-url]
 
 [crates-badge]: https://img.shields.io/crates/v/ngrok.svg
 [crates-url]: https://crates.io/crates/ngrok
@@ -12,6 +13,8 @@
 [docs-url]: https://docs.rs/ngrok
 [ci-badge]: https://github.com/ngrok/ngrok-rust/actions/workflows/ci.yml/badge.svg
 [ci-url]: https://github.com/ngrok/ngrok-rust/actions/workflows/ci.yml
+[codecov-badge]: https://codecov.io/gh/ngrok/ngrok-rust/graph/badge.svg
+[codecov-url]: https://codecov.io/gh/ngrok/ngrok-rust
 [mit-badge]: https://img.shields.io/badge/license-MIT-blue.svg
 [mit-url]: https://github.com/ngrok/ngrok-rust/blob/main/LICENSE-MIT
 [apache-badge]: https://img.shields.io/badge/license-Apache_2.0-blue.svg
