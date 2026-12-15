@@ -338,14 +338,23 @@ where
 // started on when the session was forcibly shut down.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+type OpenResp = oneshot::Sender<Result<Stream, Error>>;
+
 // The writer task responsible for receiving frames from streams or open
 // requests and writing them to the underlying stream.
 struct Writer<W> {
     shutdown: CancellationToken,
     manager: SharedStreamManager,
     window: usize,
-    open_reqs: mpsc::Receiver<oneshot::Sender<Result<Stream, Error>>>,
+    open_reqs: mpsc::Receiver<OpenResp>,
     io: W,
+}
+
+// What the writer picked to do next.
+enum Work {
+    Shutdown,
+    Open(Option<OpenResp>),
+    Frame(Option<Frame>),
 }
 
 impl<W> Writer<W>
@@ -354,6 +363,10 @@ where
 {
     async fn run(mut self) -> Result<(), Error> {
         let shutdown = self.shutdown.clone();
+        // Opens and frames take turns when both are ready, so neither can
+        // starve the other: busy streams can have a frame ready every time
+        // round, and callers retrying failed opens can keep an open queued.
+        let mut frames_first = false;
         loop {
             // After a forced shutdown, send nothing more and open no more
             // streams. Exiting drops the transport and fails queued opens.
@@ -366,50 +379,60 @@ where
             }
             // Biased so that a shutdown always wins over pending work: neither
             // a new frame nor a new stream is started once it's requested.
-            // Opens come before frames: busy streams can have a frame ready
-            // every time round, which would starve opens, while opens are
-            // few and can't starve frames.
-            select_biased! {
-                _ = shutdown.cancelled().fuse() => {},
+            let work = if frames_first {
+                select_biased! {
+                    _ = shutdown.cancelled().fuse() => Work::Shutdown,
+                    frame = self.manager.next() => Work::Frame(frame),
+                    req = self.open_reqs.next() => Work::Open(req),
+                }
+            } else {
+                select_biased! {
+                    _ = shutdown.cancelled().fuse() => Work::Shutdown,
+                    req = self.open_reqs.next() => Work::Open(req),
+                    frame = self.manager.next() => Work::Frame(frame),
+                }
+            };
+            frames_first = matches!(work, Work::Open(Some(_)));
+
+            match work {
+                // Handled at the top of the loop.
+                Work::Shutdown => {}
                 // If a request for a new stream originated locally, tell the
                 // stream manager to create it. The first dataframe from it will
                 // have the SYN flag set.
-                req = self.open_reqs.next() => {
-                    if let Some(resp_tx) = req {
-                        let (req, stream) = OpenReq::create(self.window, true);
+                Work::Open(Some(resp_tx)) => {
+                    let (req, stream) = OpenReq::create(self.window, true);
 
-                        let mut manager = self.manager.lock().await;
-                        let res = manager.create_stream(None, req);
-                        let _ = resp_tx.send(res.map(move |_| stream));
-                    }
-                },
+                    let mut manager = self.manager.lock().await;
+                    let res = manager.create_stream(None, req);
+                    let _ = resp_tx.send(res.map(move |_| stream));
+                }
                 // The stream manager produced a frame that needs to be sent to
                 // the remote.
-                frame = self.manager.next() => {
-                    if let Some(frame) = frame {
-                        let is_goaway = matches!(frame.header.typ, HeaderType::GoAway);
-                        trace!(?frame, "sending frame to remote");
-                        let send = self.io.send(frame).fuse();
-                        futures::pin_mut!(send);
-                        let sent = select! {
-                            res = send => res.is_ok(),
-                            // Give a frame that's already being sent, such as
-                            // the GOAWAY from a graceful close, a moment to
-                            // finish, as Go does. A dead transport can't hold
-                            // up shutdown for longer than this.
-                            _ = shutdown.cancelled().fuse() => matches!(
-                                tokio::time::timeout(SHUTDOWN_GRACE, send).await,
-                                Ok(Ok(()))
-                            ),
-                        };
-                        if !sent {
-                            return Err(Error::SessionClosed);
-                        }
-                        if is_goaway {
-                            return Ok(())
-                        }
+                Work::Frame(Some(frame)) => {
+                    let is_goaway = matches!(frame.header.typ, HeaderType::GoAway);
+                    trace!(?frame, "sending frame to remote");
+                    let send = self.io.send(frame).fuse();
+                    futures::pin_mut!(send);
+                    let sent = select! {
+                        res = send => res.is_ok(),
+                        // Give a frame that's already being sent, such as
+                        // the GOAWAY from a graceful close, a moment to
+                        // finish, as Go does. A dead transport can't hold
+                        // up shutdown for longer than this.
+                        _ = shutdown.cancelled().fuse() => matches!(
+                            tokio::time::timeout(SHUTDOWN_GRACE, send).await,
+                            Ok(Ok(()))
+                        ),
+                    };
+                    if !sent {
+                        return Err(Error::SessionClosed);
                     }
-                },
+                    if is_goaway {
+                        return Ok(());
+                    }
+                }
+                Work::Open(None) | Work::Frame(None) => {}
             }
         }
     }
@@ -707,6 +730,73 @@ mod test {
         .expect("the stalled writer should give up");
         assert!(res.is_err(), "the transport should be dropped");
         assert_eq!(start.elapsed(), SHUTDOWN_GRACE);
+    }
+
+    /// Frames aren't starved by a steady stream of open requests, as when
+    /// many callers retry opens that fail at the stream limit. With both
+    /// ready, the writer sends a frame after at most one open.
+    #[tokio::test]
+    async fn frames_not_starved_by_opens() {
+        const OPENS: usize = 10;
+
+        let manager = StreamManager::new(DEFAULT_STREAMS, true);
+        let mut sys_tx = manager.sys_sender();
+        let (_reader_half, writer_half) = manager.split();
+
+        let (mut open_tx, open_rx) = mpsc::channel(OPENS);
+        let mut answers = Vec::new();
+        for _ in 0..OPENS {
+            let (tx, rx) = oneshot::channel();
+            open_tx.try_send(tx).unwrap();
+            answers.push(rx);
+        }
+        sys_tx
+            .try_send(Frame::rst(StreamID::clamp(1), Error::StreamClosed))
+            .unwrap();
+
+        // When the first frame is sent, count the opens already answered.
+        let answers = Arc::new(std::sync::Mutex::new(answers));
+        let answered_before_frame = Arc::new(std::sync::Mutex::new(None));
+        let io = {
+            let answers = answers.clone();
+            let answered_before_frame = answered_before_frame.clone();
+            futures::sink::unfold((), move |(), _frame: Frame| {
+                let mut seen = answered_before_frame.lock().unwrap();
+                if seen.is_none() {
+                    let answered = answers
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .filter_map(|rx| rx.try_recv().ok().flatten())
+                        .count();
+                    *seen = Some(answered);
+                }
+                future::ready(Ok::<_, io::Error>(()))
+            })
+        };
+
+        let writer = Writer {
+            shutdown: CancellationToken::new(),
+            manager: writer_half,
+            window: DEFAULT_WINDOW,
+            open_reqs: open_rx,
+            io: Box::pin(io),
+        };
+        let task = tokio::spawn(writer.run());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while answered_before_frame.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the frame should be sent");
+        task.abort();
+
+        let answered = answered_before_frame.lock().unwrap().unwrap();
+        assert!(
+            answered <= 1,
+            "{answered} of {OPENS} opens were answered before the frame was sent"
+        );
     }
 
     /// Opens aren't starved by a steady stream of outgoing frames, as when
