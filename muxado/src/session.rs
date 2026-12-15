@@ -404,7 +404,17 @@ where
                     let (req, stream) = OpenReq::create(self.window, true);
 
                     let mut manager = self.manager.lock().await;
-                    let res = manager.create_stream(None, req);
+                    // Checked under the lock: a shutdown or GOAWAY that got
+                    // here first has already failed the session's streams,
+                    // and a stream created now would never send anything.
+                    // Go's OpenStream refuses these too.
+                    let res = if shutdown.is_cancelled() {
+                        Err(Error::SessionClosed)
+                    } else if manager.is_terminated() {
+                        Err(Error::RemoteGoneAway)
+                    } else {
+                        manager.create_stream(None, req)
+                    };
                     let _ = resp_tx.send(res.map(move |_| stream));
                 }
                 // The stream manager produced a frame that needs to be sent to
@@ -730,6 +740,49 @@ mod test {
         .expect("the stalled writer should give up");
         assert!(res.is_err(), "the transport should be dropped");
         assert_eq!(start.elapsed(), SHUTDOWN_GRACE);
+    }
+
+    /// After the remote sends a GOAWAY, opens fail rather than returning a
+    /// stream that nothing will ever send for.
+    #[tokio::test(start_paused = true)]
+    async fn open_after_remote_goaway_fails() {
+        let (left, right) = io::duplex(64 * 1024);
+        let mut remote = Framed::new(left, FrameCodec::default());
+        let mut client = SessionBuilder::new(right).client().start();
+
+        // A well-formed GOAWAY with an empty message. Frame::goaway leaves
+        // the 8 fixed bytes out of the length, so build it by hand.
+        remote
+            .send(Frame {
+                header: Header {
+                    length: crate::frame::Length::clamp(8),
+                    typ: HeaderType::GoAway,
+                    ..Default::default()
+                },
+                body: Body::GoAway {
+                    last_stream_id: StreamID::clamp(0),
+                    error: Error::None,
+                    message: Default::default(),
+                },
+            })
+            .await
+            .unwrap();
+
+        // The reader ends on the GOAWAY, which ends accept.
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(1), client.accept())
+            .await
+            .expect("accept should end after the GOAWAY");
+        assert!(accepted.is_none());
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), client.open())
+            .await
+            .expect("open shouldn't hang");
+        assert!(
+            matches!(res, Err(Error::RemoteGoneAway)),
+            "open after GOAWAY: {:?}",
+            res.map(|_| ())
+        );
+        drop(remote);
     }
 
     /// Frames aren't starved by a steady stream of open requests, as when
