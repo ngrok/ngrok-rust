@@ -198,10 +198,14 @@ impl HeartbeatCtl {
 
     fn start_check(
         &mut self,
-        mut mark: mpsc::Receiver<Duration>,
+        mut mark: mpsc::Receiver<(Duration, Duration)>,
         cb: Option<Arc<dyn HeartbeatHandler>>,
         dropped: awaitdrop::WaitFuture,
     ) -> Result<(), io::Error> {
+        // After the first reply, the interval comes from the requester, not
+        // from `durations`: it's the one the next heartbeat was scheduled
+        // with. `durations` can hold an interval the requester never acted
+        // on, when it changed twice before the requester woke up.
         let (mut interval, mut tolerance) = self.get_durations();
         let durations = self.durations.clone();
 
@@ -212,7 +216,10 @@ impl HeartbeatCtl {
                     loop {
                         let latency = match tokio::time::timeout_at(deadline, mark.recv()).await {
                             Err(_) => None,
-                            Ok(Some(lat)) => Some(lat),
+                            Ok(Some((lat, next_interval))) => {
+                                interval = next_interval;
+                                Some(lat)
+                            }
                             Ok(None) => return,
                         };
                         // A failing handler says nothing about whether the
@@ -229,7 +236,7 @@ impl HeartbeatCtl {
                         // causing the goroutine to exit *anyway*. If we didn't reset
                         // the deadline here, it would timeout immediately rather than
                         // blocking indefinitely as in Go.
-                        (interval, tolerance) = get_durations(&durations);
+                        tolerance = get_durations(&durations).1;
                         deadline = tokio::time::Instant::now() + interval + tolerance;
                     }
                 }
@@ -248,7 +255,7 @@ impl HeartbeatCtl {
         &mut self,
         mut stream: TypedStream,
         mut on_demand: mpsc::Receiver<oneshot::Sender<Duration>>,
-        mark: mpsc::Sender<Duration>,
+        mark: mpsc::Sender<(Duration, Duration)>,
         drop_waiter: awaitdrop::WaitFuture,
     ) -> Result<(), io::Error> {
         let mut interval = self.get_durations().0;
@@ -266,11 +273,11 @@ impl HeartbeatCtl {
                         let mut resp_chan: Option<oneshot::Sender<Duration>> = None;
 
                         // Pick up interval changes. The check task's current
-                        // deadline is based on an earlier interval, so the
-                        // heartbeat that's already due is never pushed back:
-                        // a new interval can only bring it forward, and no
-                        // earlier than now. Later ones follow the new
-                        // interval.
+                        // deadline is based on the interval sent with the
+                        // last reply, so the heartbeat that's already due is
+                        // never pushed back: a new interval can only bring it
+                        // forward, and no earlier than now. Later ones follow
+                        // the new interval.
                         let new_interval = get_durations(&durations).0;
                         if new_interval != interval {
                             interval = new_interval;
@@ -329,7 +336,11 @@ impl HeartbeatCtl {
                         if let Some(resp_chan) = resp_chan {
                             let _ = resp_chan.send(latency);
                         } else {
-                            let _ = mark.send(latency).await;
+                            // The next heartbeat is scheduled `interval` after
+                            // this one was sent, and interval changes only
+                            // bring it forward: tell the check task so its
+                            // deadline follows the same schedule.
+                            let _ = mark.send((latency, interval)).await;
                         }
                     }
                 }
@@ -586,6 +597,55 @@ mod test {
         ctl.set_interval(Duration::from_secs(20));
 
         let res = tokio::time::timeout(Duration::from_secs(120), hb.accept_typed()).await;
+        assert!(res.is_err(), "session should stay open");
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(Option::is_some), "{calls:?}");
+    }
+
+    /// An interval the requester never schedules doesn't set the check
+    /// task's deadline. Here the check task sees a 1 s interval that the
+    /// requester misses, because the interval changes again to 20 s before
+    /// the requester looks. The requester keeps its beat 10 s out, so a
+    /// deadline based on 1 s would report a healthy session as missed.
+    #[tokio::test(start_paused = true)]
+    async fn skipped_interval_doesnt_set_deadline() {
+        let durations: Arc<std::sync::OnceLock<Arc<(AtomicU64, AtomicU64)>>> = Default::default();
+        let calls: Calls = Default::default();
+        let (d, c) = (durations.clone(), calls.clone());
+        // On the first reply, store a 1 s interval without waking the
+        // requester. That's the state between two set_interval calls
+        // before the requester has run.
+        let handler = move |lat: Option<Duration>| {
+            let mut calls = c.lock().unwrap();
+            if calls.is_empty() {
+                d.get()
+                    .unwrap()
+                    .0
+                    .store(Duration::from_secs(1).as_nanos() as u64, Ordering::Relaxed);
+            }
+            calls.push(lat);
+            async { Ok::<(), Box<dyn StdError>>(()) }
+        };
+
+        let (left, right) = duplex(64 * 1024);
+        let server = Typed::new(SessionBuilder::new(left).server().start());
+        let (mut server, _server_ctl) = Heartbeat::start(server, config(None)).await.unwrap();
+        tokio::spawn(async move { while server.accept_typed().await.is_ok() {} });
+
+        let client = Typed::new(SessionBuilder::new(right).client().start());
+        let cfg = HeartbeatConfig {
+            interval: Duration::from_secs(10),
+            tolerance: Duration::from_secs(2),
+            handler: Some(Arc::new(handler)),
+        };
+        let (mut hb, ctl) = Heartbeat::start(client, cfg).await.unwrap();
+        durations.set(ctl.durations.clone()).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        ctl.set_interval(Duration::from_secs(20));
+
+        let res = tokio::time::timeout(Duration::from_secs(60), hb.accept_typed()).await;
         assert!(res.is_err(), "session should stay open");
         let calls = calls.lock().unwrap();
         assert!(calls.iter().all(Option::is_some), "{calls:?}");
