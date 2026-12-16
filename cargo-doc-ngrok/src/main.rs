@@ -70,7 +70,7 @@ async fn main() -> Result<(), BoxError> {
 
     let default_package = args
         .package
-        .or(meta.root_package().map(|p| p.name.clone()))
+        .or(meta.root_package().map(|p| p.name.to_string()))
         .ok_or("No default package found. You must provide one with -p")?;
     let root_dir = meta.workspace_root;
     let target_dir = meta.target_directory;
