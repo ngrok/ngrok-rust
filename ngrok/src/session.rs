@@ -653,6 +653,7 @@ impl SessionBuilder {
 
     /// Configures the duration to wait for a response to a heartbeat before
     /// assuming the session connection is dead and attempting to reconnect.
+    /// Tolerances under 1 second, including zero, are treated as 1 second.
     ///
     /// See the [heartbeat_tolerance parameter in the ngrok docs] for additional
     /// details.

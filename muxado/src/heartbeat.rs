@@ -57,6 +57,24 @@ const HEARTBEAT_TYPE: StreamType = StreamType::clamp(0xFFFFFFFF);
 // timing them out.
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
 
+// The smallest tolerance. The deadline for a reply is set when the previous
+// reply arrives, but heartbeats are sent on a fixed schedule, so each reply
+// may come back at most `tolerance` later than the one before. Below this,
+// ordinary jitter would close a healthy session, so smaller tolerances,
+// including zero, are raised to this.
+const MIN_TOLERANCE: Duration = Duration::from_secs(1);
+
+// A heartbeat reply, sent from the requester to the check task.
+struct Reply {
+    latency: Duration,
+    // The interval the next scheduled heartbeat follows.
+    interval: Duration,
+    // Whether to pass the latency to the handler. Replies to
+    // `HeartbeatCtl::beat` go to its caller instead, but they still show that
+    // the remote is alive.
+    report: bool,
+}
+
 /// Wrapper for a muxado [TypedSession] that adds heartbeating over a dedicated
 /// typed stream.
 pub struct Heartbeat<S> {
@@ -113,7 +131,8 @@ pub struct HeartbeatConfig {
     /// The interval on which heartbeats will be sent.
     pub interval: Duration,
     /// The amount of time past a missed heartbeat that the other side will be
-    /// considered dead. Once it is, the session is closed.
+    /// considered dead. Once it is, the session is closed. Tolerances under 1
+    /// second, including zero, are treated as 1 second.
     pub tolerance: Duration,
     /// An optional callback to run when a heartbeat is received.
     pub handler: Option<Arc<dyn HeartbeatHandler>>,
@@ -205,7 +224,8 @@ impl HeartbeatCtl {
         self.interval_changed.notify_one();
     }
 
-    /// Change the heartbeat tolerance.
+    /// Change the heartbeat tolerance. Tolerances under 1 second, including
+    /// zero, are treated as 1 second.
     pub fn set_tolerance(&self, tolerance: Duration) {
         self.durations
             .1
@@ -214,7 +234,7 @@ impl HeartbeatCtl {
 
     fn start_check(
         &mut self,
-        mut mark: mpsc::Receiver<(Duration, Duration)>,
+        mut mark: mpsc::Receiver<Reply>,
         cb: Option<Arc<dyn HeartbeatHandler>>,
         dead: CancellationToken,
         shutdown: Option<ShutdownHandle>,
@@ -241,14 +261,15 @@ impl HeartbeatCtl {
                 let mut deadline = tokio::time::Instant::now() + interval + tolerance;
                 loop {
                     match tokio::time::timeout_at(deadline, mark.recv()).await {
-                        Ok(Some((lat, next_interval))) => {
-                            interval = next_interval;
+                        Ok(Some(reply)) => {
+                            interval = reply.interval;
                             // A failing handler says nothing about whether
                             // the connection is alive. Closing the session
                             // over it would make a handler that always fails
                             // reconnect as fast as the network allows.
-                            if let Some(cb) = cb
-                                && let Err(error) = cb.handle_heartbeat(Some(lat)).await
+                            if reply.report
+                                && let Some(cb) = cb
+                                && let Err(error) = cb.handle_heartbeat(Some(reply.latency)).await
                             {
                                 tracing::warn!(%error, "heartbeat handler error");
                             }
@@ -307,7 +328,7 @@ impl HeartbeatCtl {
         &mut self,
         mut stream: TypedStream,
         mut on_demand: mpsc::Receiver<oneshot::Sender<Duration>>,
-        mark: mpsc::Sender<(Duration, Duration)>,
+        mark: mpsc::Sender<Reply>,
         dead: CancellationToken,
         shutdown: Option<ShutdownHandle>,
         drop_waiter: awaitdrop::WaitFuture,
@@ -411,15 +432,28 @@ impl HeartbeatCtl {
 
                         let latency = std::time::Instant::now() - start;
 
-                        if let Some(resp_chan) = resp_chan {
-                            let _ = resp_chan.send(latency);
-                        } else {
-                            // The next heartbeat is scheduled `interval` after
-                            // this one was sent, and interval changes only
-                            // bring it forward: tell the check task so its
-                            // deadline follows the same schedule.
-                            let _ = mark.send((latency, interval)).await;
-                        }
+                        // Any reply, scheduled or on-demand, shows the remote
+                        // is alive, so every one resets the check task's
+                        // deadline. Otherwise an on-demand heartbeat that
+                        // delays a scheduled one could close a healthy
+                        // session. The next scheduled heartbeat is due at most
+                        // `interval` from now, and interval changes only bring
+                        // it forward: send the interval so the deadline
+                        // follows the same schedule.
+                        let report = match resp_chan {
+                            Some(resp_chan) => {
+                                let _ = resp_chan.send(latency);
+                                false
+                            }
+                            None => true,
+                        };
+                        let _ = mark
+                            .send(Reply {
+                                latency,
+                                interval,
+                                report,
+                            })
+                            .await;
                     }
                 }
                 .boxed(),
@@ -546,7 +580,7 @@ where
 fn get_durations(durations: &Arc<(AtomicU64, AtomicU64)>) -> (Duration, Duration) {
     (
         Duration::from_nanos(durations.0.load(Ordering::Relaxed)).max(MIN_INTERVAL),
-        Duration::from_nanos(durations.1.load(Ordering::Relaxed)),
+        Duration::from_nanos(durations.1.load(Ordering::Relaxed)).max(MIN_TOLERANCE),
     )
 }
 
@@ -771,13 +805,26 @@ mod test {
         interval: Duration,
         tolerance: Duration,
     ) -> (Heartbeat<Typed<crate::MuxadoSession>>, HeartbeatCtl, Calls) {
+        slow_pair(interval, tolerance, |_| Duration::ZERO).await
+    }
+
+    /// Like [healthy_pair], but the server waits `delay(n)` before answering
+    /// the `n`th heartbeat, counting from zero.
+    async fn slow_pair(
+        interval: Duration,
+        tolerance: Duration,
+        delay: fn(usize) -> Duration,
+    ) -> (Heartbeat<Typed<crate::MuxadoSession>>, HeartbeatCtl, Calls) {
         let (left, right) = duplex(64 * 1024);
         let mut server = Typed::new(SessionBuilder::new(left).server().start());
         tokio::spawn(async move {
             while let Ok(mut stream) = server.accept_typed().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4];
+                    let mut n = 0;
                     while stream.read_exact(&mut buf).await.is_ok() {
+                        tokio::time::sleep(delay(n)).await;
+                        n += 1;
                         if stream.write_all(&buf).await.is_err() {
                             return;
                         }
@@ -795,6 +842,58 @@ mod test {
         };
         let (hb, ctl) = Heartbeat::start(client, cfg).await.unwrap();
         (hb, ctl, calls)
+    }
+
+    /// A reply to an on-demand heartbeat counts as a sign of life. Here the
+    /// remote takes 1.25 s to answer, longer than the 1 s interval, so the
+    /// `beat` queued during the first heartbeat holds up the next scheduled
+    /// one by a whole round trip. Its scheduled reply then comes 2.5 s after
+    /// the previous scheduled one, past interval + tolerance, while the reply
+    /// to `beat` arrived in between.
+    #[tokio::test(start_paused = true)]
+    async fn beat_reply_keeps_session() {
+        let (mut hb, ctl, calls) =
+            slow_pair(Duration::from_secs(1), Duration::from_secs(1), |_| {
+                Duration::from_millis(1250)
+            })
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (beat, res) = tokio::join!(
+            ctl.beat(),
+            tokio::time::timeout(Duration::from_secs(30), hb.accept_typed())
+        );
+        beat.expect("on-demand heartbeat");
+        assert!(res.is_err(), "session should stay open");
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(Option::is_some), "{calls:?}");
+    }
+
+    /// A zero tolerance is raised to [MIN_TOLERANCE], so a reply that's a
+    /// little slower than the one before doesn't close the session, whether
+    /// the tolerance comes from the config or from `set_tolerance`.
+    #[tokio::test(start_paused = true)]
+    async fn zero_tolerance_allows_jitter() {
+        let (mut hb, ctl, calls) = slow_pair(Duration::from_secs(1), Duration::ZERO, |n| {
+            Duration::from_millis(if n % 2 == 0 { 0 } else { 200 })
+        })
+        .await;
+
+        let res = tokio::time::timeout(Duration::from_secs(10), hb.accept_typed()).await;
+        assert!(
+            res.is_err(),
+            "session should stay open with a zero tolerance"
+        );
+        ctl.set_tolerance(Duration::ZERO);
+        let res = tokio::time::timeout(Duration::from_secs(10), hb.accept_typed()).await;
+        assert!(
+            res.is_err(),
+            "session should stay open after set_tolerance(0)"
+        );
+
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(Option::is_some), "{calls:?}");
+        assert!(calls.len() >= 18, "{}", calls.len());
     }
 
     /// Lowering the interval long after the last heartbeat sends one
