@@ -1,6 +1,7 @@
 use std::{
     fs::read_to_string,
     io,
+    str::FromStr,
 };
 
 use serde::{
@@ -105,11 +106,19 @@ impl TryFrom<Result<Policy, InvalidPolicy>> for Policy {
     }
 }
 
+impl FromStr for Policy {
+    type Err = InvalidPolicy;
+
+    fn from_str(other: &str) -> Result<Policy, Self::Err> {
+        Policy::from_json(other)
+    }
+}
+
 impl TryFrom<&str> for Policy {
     type Error = InvalidPolicy;
 
     fn try_from(other: &str) -> Result<Policy, Self::Error> {
-        Policy::from_json(other)
+        other.parse()
     }
 }
 
