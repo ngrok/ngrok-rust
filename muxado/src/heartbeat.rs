@@ -112,6 +112,11 @@ pub trait HeartbeatHandler: Send + Sync + 'static {
     ///
     /// An error returned from this is logged and otherwise ignored: it
     /// doesn't stop heartbeats or close the session.
+    ///
+    /// Calls are made from a task of their own, one at a time, so a slow
+    /// handler doesn't hold up heartbeats or the timeout. While a call is
+    /// running, the latency of one more heartbeat is kept for the next call
+    /// and any after it are dropped. The `None` call is never dropped.
     async fn handle_heartbeat(&self, latency: Option<Duration>) -> Result<(), Box<dyn StdError>>;
 }
 
@@ -255,23 +260,46 @@ impl HeartbeatCtl {
             TimedOut,
         }
 
+        // The handler runs in a task of its own, one call at a time, so a
+        // slow or stuck handler can't stop this task from watching the
+        // deadline, nor stall the requester, which waits for this task to
+        // take each reply. That includes a handler that calls
+        // `HeartbeatCtl::beat`, whose replies come through this task too.
+        // While a call is running, one latency waits for it and later ones
+        // are dropped.
+        let reports = cb.map(|cb| {
+            let (tx, mut rx) = mpsc::channel::<Option<Duration>>(1);
+            // Not stopped when the heartbeat is dropped: what follows a missed
+            // heartbeat closes the session, which usually makes its owner drop
+            // the heartbeat, for example to reconnect. That mustn't cut short
+            // the handler's last call. The task ends once this side is gone
+            // and the queue is empty.
+            tokio::spawn(async move {
+                while let Some(latency) = rx.recv().await {
+                    // A failing handler says nothing about whether the
+                    // connection is alive. Closing the session over it would
+                    // make a handler that always fails reconnect as fast as
+                    // the network allows.
+                    if let Err(error) = cb.handle_heartbeat(latency).await {
+                        tracing::warn!(%error, "heartbeat handler error");
+                    }
+                }
+            });
+            tx
+        });
+
         tokio::spawn(async move {
-            let cb = cb.as_ref();
             let check = async {
                 let mut deadline = tokio::time::Instant::now() + interval + tolerance;
                 loop {
                     match tokio::time::timeout_at(deadline, mark.recv()).await {
                         Ok(Some(reply)) => {
                             interval = reply.interval;
-                            // A failing handler says nothing about whether
-                            // the connection is alive. Closing the session
-                            // over it would make a handler that always fails
-                            // reconnect as fast as the network allows.
                             if reply.report
-                                && let Some(cb) = cb
-                                && let Err(error) = cb.handle_heartbeat(Some(reply.latency)).await
+                                && let Some(reports) = &reports
+                                && reports.try_send(Some(reply.latency)).is_err()
                             {
-                                tracing::warn!(%error, "heartbeat handler error");
+                                tracing::debug!("heartbeat handler busy, latency dropped");
                             }
                         }
                         // The requester exited. Either the heartbeat stream
@@ -294,10 +322,8 @@ impl HeartbeatCtl {
                     deadline = tokio::time::Instant::now() + interval + tolerance;
                 }
             };
-            // Only the loop stops when the heartbeat is dropped. What follows
-            // closes the session, which usually makes its owner drop the
-            // heartbeat, for example to reconnect. That mustn't cut short the
-            // handler's last call.
+            // Only the loop stops when the heartbeat is dropped, for the same
+            // reason the handler task doesn't.
             let ended = select! {
                 ended = check => ended,
                 _ = dropped => Ended::Quietly,
@@ -306,16 +332,15 @@ impl HeartbeatCtl {
             if matches!(ended, Ended::TimedOut) {
                 // The deadline passed without a heartbeat reply. As in the Go
                 // implementation, consider the session dead and close it so
-                // that accept fails and owners can reconnect. Do this before
-                // calling the handler so that a slow handler can't delay it.
+                // that accept fails and owners can reconnect.
                 dead.cancel();
                 if let Some(shutdown) = shutdown {
                     shutdown.shutdown();
                 }
-                if let Some(cb) = cb
-                    && let Err(error) = cb.handle_heartbeat(None).await
-                {
-                    tracing::debug!(%error, "heartbeat handler error");
+                // Unlike a latency, this is never dropped: wait for room
+                // behind the call that's running and any latency queued.
+                if let Some(reports) = &reports {
+                    let _ = reports.send(None).await;
                 }
             }
             tracing::debug!("check exited");
@@ -815,6 +840,18 @@ mod test {
         tolerance: Duration,
         delay: fn(usize) -> Duration,
     ) -> (Heartbeat<Typed<crate::MuxadoSession>>, HeartbeatCtl, Calls) {
+        let (handler, calls) = recorder();
+        let (hb, ctl) = pair_with_handler(interval, tolerance, delay, handler).await;
+        (hb, ctl, calls)
+    }
+
+    /// Like [slow_pair], with the given handler.
+    async fn pair_with_handler(
+        interval: Duration,
+        tolerance: Duration,
+        delay: fn(usize) -> Duration,
+        handler: Arc<dyn HeartbeatHandler>,
+    ) -> (Heartbeat<Typed<crate::MuxadoSession>>, HeartbeatCtl) {
         let (left, right) = duplex(64 * 1024);
         let mut server = Typed::new(SessionBuilder::new(left).server().start());
         tokio::spawn(async move {
@@ -833,15 +870,91 @@ mod test {
             }
         });
 
-        let (handler, calls) = recorder();
         let client = Typed::new(SessionBuilder::new(right).client().start());
         let cfg = HeartbeatConfig {
             interval,
             tolerance,
             handler: Some(handler),
         };
-        let (hb, ctl) = Heartbeat::start(client, cfg).await.unwrap();
-        (hb, ctl, calls)
+        Heartbeat::start(client, cfg).await.unwrap()
+    }
+
+    /// A handler that awaits several `beat` calls in a row doesn't deadlock
+    /// the heartbeat. Replies to `beat` pass through the check task, so with
+    /// the handler run inline there, the requester blocked handing over the
+    /// second reply and the third `beat` was never answered.
+    #[tokio::test(start_paused = true)]
+    async fn handler_awaiting_beats_doesnt_deadlock() {
+        let ctl_slot: Arc<std::sync::OnceLock<HeartbeatCtl>> = Default::default();
+        let beats: Arc<Mutex<Vec<bool>>> = Default::default();
+        let (slot, b) = (ctl_slot.clone(), beats.clone());
+        let handler = move |lat: Option<Duration>| {
+            let (slot, b) = (slot.clone(), b.clone());
+            async move {
+                // Only on the first call, once the test has handed over the
+                // HeartbeatCtl.
+                if lat.is_some()
+                    && b.lock().unwrap().is_empty()
+                    && let Some(ctl) = slot.get()
+                {
+                    for _ in 0..3 {
+                        let ok = ctl.beat().await.is_ok();
+                        b.lock().unwrap().push(ok);
+                    }
+                }
+                Ok::<(), Box<dyn StdError>>(())
+            }
+        };
+        let (mut hb, ctl) = pair_with_handler(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |_| Duration::ZERO,
+            Arc::new(handler),
+        )
+        .await;
+        assert!(ctl_slot.set(ctl).is_ok());
+
+        let res = tokio::time::timeout(Duration::from_secs(10), hb.accept_typed()).await;
+        assert!(res.is_err(), "session should stay open");
+        assert_eq!(*beats.lock().unwrap(), vec![true, true, true]);
+    }
+
+    /// A handler that never returns doesn't stop a missed heartbeat from
+    /// closing the session. With the handler run inline in the check task,
+    /// the deadline was never looked at again.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_handler_doesnt_stop_timeout() {
+        let handler = |lat: Option<Duration>| async move {
+            if lat.is_some() {
+                std::future::pending::<()>().await;
+            }
+            Ok::<(), Box<dyn StdError>>(())
+        };
+        // The remote answers the first heartbeat and then goes quiet.
+        let (mut hb, _ctl) = pair_with_handler(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            |n| {
+                if n == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(3600)
+                }
+            },
+            Arc::new(handler),
+        )
+        .await;
+
+        let start = tokio::time::Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(60), hb.accept_typed())
+            .await
+            .expect("accept should fail after a missed heartbeat");
+        assert!(matches!(res, Err(Error::SessionClosed)));
+        assert!(
+            start.elapsed() <= Duration::from_secs(2) + Duration::from_millis(10),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// A reply to an on-demand heartbeat counts as a sign of life. Here the

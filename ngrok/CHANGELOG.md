@@ -2,6 +2,7 @@
 - Close the session and reconnect when a heartbeat reply doesn't arrive within the heartbeat interval plus tolerance, or when the heartbeat stream fails. Before, a connection that stopped answering heartbeats without erroring, such as a half-open TCP connection or one dropped by a NAT, was never closed: the session sent no more heartbeats, never reconnected, and its tunnels stopped receiving connections.
 - Heartbeat tolerances under 1 second, including zero, are treated as 1 second when deciding a heartbeat was missed, so jitter alone can't close the session.
 - A heartbeat handler set with `SessionBuilder::handle_heartbeat` is now called with `None` once when a heartbeat is missed, as the session closes, rather than repeatedly while the session stays up.
+- A heartbeat handler set with `SessionBuilder::handle_heartbeat` that is slow or never returns no longer stops heartbeats or keeps a missed heartbeat from closing the session. While it's running, one more latency is kept for its next call and later ones are dropped.
 - If a heartbeat handler returns an error, the error is now logged and the handler keeps being called. Before, the handler was never called again, so later missed heartbeats went unreported.
 - `Session::close` marks the session closed before it closes the connection, so the close can't be taken for a lost connection and start a reconnect.
 
