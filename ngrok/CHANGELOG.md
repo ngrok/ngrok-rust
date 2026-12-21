@@ -5,6 +5,10 @@
 - A heartbeat handler set with `SessionBuilder::handle_heartbeat` that is slow or never returns no longer stops heartbeats or keeps a missed heartbeat from closing the session. While it's running, one more latency is kept for its next call and later ones are dropped.
 - If a heartbeat handler returns an error, the error is now logged and the handler keeps being called. Before, the handler was never called again, so later missed heartbeats went unreported.
 - `Session::close` marks the session closed before it closes the connection, so the close can't be taken for a lost connection and start a reconnect.
+- Fix a panic when connecting with both the `aws-lc-rs` and `ring` features enabled and no process default `CryptoProvider` installed. aws-lc-rs is now used. Connecting through an HTTP proxy in that setup still panics.
+- ngrok no longer installs a process default rustls `CryptoProvider` as a side effect of connecting. It still uses the default if the application installed one.
+- When only some of the host's root certificates can be loaded, use those and log the errors. It's an error only if none load.
+- Update rustls-native-certs to 0.8 and drop the unmaintained `rustls-pemfile` dependency.
 
 ## 0.19.1
 - Cap the wait between reconnect attempts after a session loses its connection. It starts at 50 ms and doubles up to 30 s, scaled by a random factor in [0, 1) so that sessions that drop together don't reconnect at the same moment. Before, the wait grew 50-fold per attempt with no limit: about 1 h 44 min before the fifth attempt, and a wait long enough to overflow the clock ended reconnecting for good.

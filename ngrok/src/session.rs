@@ -28,7 +28,12 @@ use futures::{
 use futures_rustls::rustls::{
     self,
     RootCertStore,
-    pki_types,
+    crypto::CryptoProvider,
+    pki_types::{
+        self,
+        CertificateDer,
+        pem::PemObject,
+    },
 };
 use hyper_http_proxy::{
     Intercept,
@@ -43,7 +48,6 @@ use once_cell::sync::{
     OnceCell,
 };
 use regex::Regex;
-use rustls_pemfile::Item;
 use thiserror::Error;
 use tokio::{
     io::{
@@ -960,22 +964,17 @@ impl SessionBuilder {
         // generate a default TLS config
         let mut root_store = rustls::RootCertStore::empty();
         let cert_pem = self.ca_cert.as_ref().map_or(CERT_BYTES, |it| it.as_ref());
-        let certs = rustls_pemfile::read_all(&mut io::Cursor::new(cert_pem))
-            .filter_map(|it| match it {
-                Ok(Item::X509Certificate(bs)) => Some(bs),
-                Err(e) => {
-                    warn!(error = ?e, "skipping certificate which failed to parse");
-                    None
-                }
-                Ok(_) => {
-                    warn!("skipping non-x509 certificate");
-                    None
-                }
+        let certs = CertificateDer::pem_slice_iter(cert_pem)
+            .filter_map(|it| {
+                it.inspect_err(|error| {
+                    warn!(?error, "skipping certificate which failed to parse");
+                })
+                .ok()
             })
             .collect::<Vec<_>>();
         root_store.add_parsable_certificates(certs);
 
-        rustls::ClientConfig::builder()
+        client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth()
     }
@@ -1280,19 +1279,62 @@ impl Session {
     }
 }
 
+/// The provider to use for TLS: the process default if the application has set
+/// one, otherwise the one picked by this crate's features.
+pub(crate) fn crypto_provider() -> Option<Arc<CryptoProvider>> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Some(provider.clone());
+    }
+    #[cfg(feature = "aws-lc-rs")]
+    return Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    #[allow(deprecated)]
+    return Some(Arc::new(rustls::crypto::ring::default_provider()));
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    None
+}
+
+fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    let provider = crypto_provider().expect(
+        "no rustls CryptoProvider: enable the aws-lc-rs or ring feature, or install a default",
+    );
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("provider supports the default TLS versions")
+}
+
+/// Some host certificates may load even when others don't, so this only fails
+/// when there were errors and nothing loaded.
+fn usable_certs<E>(
+    certs: Vec<CertificateDer<'static>>,
+    mut errors: Vec<E>,
+) -> io::Result<Vec<CertificateDer<'static>>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if certs.is_empty()
+        && let Some(error) = errors.pop()
+    {
+        return Err(io::Error::other(error));
+    }
+    for error in errors {
+        warn!(%error, "failed to load some host root certificates");
+    }
+    Ok(certs)
+}
+
 pub(crate) fn host_certs_tls_config() -> Result<rustls::ClientConfig, &'static io::Error> {
     // The root certificate store, lazily loaded once.
     static ROOT_STORE: Lazy<Result<RootCertStore, io::Error>> = Lazy::new(|| {
-        let der_certs = rustls_native_certs::load_native_certs()?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let loaded = rustls_native_certs::load_native_certs();
+        let certs = usable_certs(loaded.certs, loaded.errors)?;
         let mut root_store = RootCertStore::empty();
-        root_store.add_parsable_certificates(der_certs);
+        root_store.add_parsable_certificates(certs);
         Ok(root_store)
     });
 
     let root_store = ROOT_STORE.as_ref()?;
-    Ok(rustls::ClientConfig::builder()
+    Ok(client_config_builder()
         .with_root_certificates(root_store.clone())
         .with_no_client_auth())
 }
@@ -2332,5 +2374,45 @@ mod test {
             "heartbeats should keep being sent and answered, got {}",
             beats.len(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tls_test {
+    use super::*;
+
+    fn bundled_certs() -> Vec<CertificateDer<'static>> {
+        CertificateDer::pem_slice_iter(CERT_BYTES)
+            .collect::<Result<_, _>>()
+            .expect("bundled CA should parse")
+    }
+
+    #[test]
+    fn bundled_ca_is_usable() {
+        let certs = bundled_certs();
+        assert!(!certs.is_empty());
+        let (added, ignored) = RootCertStore::empty().add_parsable_certificates(certs);
+        assert!(added > 0);
+        assert_eq!(ignored, 0);
+    }
+
+    // With --all-features this also covers aws-lc-rs and ring both being
+    // enabled, where rustls can't pick a provider itself.
+    #[test]
+    fn default_tls_config_has_a_provider() {
+        SessionBuilder::default().get_or_create_tls_config();
+    }
+
+    #[test]
+    fn host_certs_survive_partial_failure() {
+        let certs = bundled_certs();
+        let usable = usable_certs(certs.clone(), vec![io::Error::other("unreadable")]).unwrap();
+        assert_eq!(usable, certs);
+    }
+
+    #[test]
+    fn host_certs_fail_when_nothing_loads() {
+        let err = usable_certs(vec![], vec![io::Error::other("unreadable")]).unwrap_err();
+        assert!(err.to_string().contains("unreadable"));
     }
 }
