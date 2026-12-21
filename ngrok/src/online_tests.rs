@@ -34,7 +34,6 @@ use futures::{
 };
 use futures_rustls::rustls::{
     ClientConfig,
-    RootCertStore,
     pki_types,
 };
 // use native_tls;
@@ -48,7 +47,6 @@ use hyper_util::{
     rt::TokioExecutor,
     server,
 };
-use once_cell::sync::Lazy;
 use paste::paste;
 use proxy_protocol::ProxyHeader;
 use rand::{
@@ -929,19 +927,7 @@ async fn session_tls_config() -> Result<(), BoxError> {
 }
 
 fn tls_client_config() -> Result<Arc<ClientConfig>, &'static io::Error> {
-    static CONFIG: Lazy<Result<Arc<ClientConfig>, io::Error>> = Lazy::new(|| {
-        let der_certs = rustls_native_certs::load_native_certs()?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut root_store = RootCertStore::empty();
-        root_store.add_parsable_certificates(der_certs);
-        let config = ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(Arc::new(config))
-    });
-
-    Ok(CONFIG.as_ref()?.clone())
+    crate::session::host_certs_tls_config().map(Arc::new)
 }
 
 #[traced_test]

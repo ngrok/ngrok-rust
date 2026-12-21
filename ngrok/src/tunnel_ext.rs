@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use bitflags::bitflags;
 use futures::stream::TryStreamExt;
 use futures_rustls::rustls::{
-    self,
     ClientConfig,
     pki_types,
 };
@@ -236,7 +235,7 @@ fn tls_config(
                 let verify_upstream_tls = (p & TlsFlags::FLAG_verify_upstream_tls.bits()) != 0;
                 let mut config = crate::session::host_certs_tls_config()?;
                 if !verify_upstream_tls {
-                    let provider = rustls::crypto::CryptoProvider::get_default()
+                    let provider = crate::session::crypto_provider()
                         .ok_or(&*NO_CRYPTO_PROVIDER_ERROR)?
                         .as_ref()
                         .clone();
