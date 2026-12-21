@@ -25,16 +25,6 @@ use futures::{
     FutureExt,
     prelude::*,
 };
-use futures_rustls::rustls::{
-    self,
-    RootCertStore,
-    crypto::CryptoProvider,
-    pki_types::{
-        self,
-        CertificateDer,
-        pem::PemObject,
-    },
-};
 use hyper_http_proxy::{
     Intercept,
     Proxy,
@@ -48,6 +38,15 @@ use once_cell::sync::{
     OnceCell,
 };
 use regex::Regex;
+use rustls::{
+    RootCertStore,
+    crypto::CryptoProvider,
+    pki_types::{
+        self,
+        CertificateDer,
+        pem::PemObject,
+    },
+};
 use thiserror::Error;
 use tokio::{
     io::{
@@ -1290,6 +1289,11 @@ pub(crate) fn crypto_provider() -> Option<Arc<CryptoProvider>> {
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
+        // The application may have enabled a provider on rustls directly. Only
+        // the deprecated builder can pick it up. It panics if there's none.
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        #[allow(deprecated)]
+        let _ = rustls::ClientConfig::builder();
     }
     CryptoProvider::get_default().cloned()
 }
@@ -1320,10 +1324,11 @@ fn usable_certs(
     Ok(certs)
 }
 
-/// Keep the kind of an underlying I/O error, since callers see only the kind.
+/// Give the error a matching I/O error kind, since callers see only the kind.
 fn native_certs_error(error: rustls_native_certs::Error) -> io::Error {
     let kind = match &error.kind {
         rustls_native_certs::ErrorKind::Io { inner, .. } => inner.kind(),
+        rustls_native_certs::ErrorKind::Pem(_) => io::ErrorKind::InvalidData,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
@@ -2426,5 +2431,14 @@ mod tls_test {
         let missing = io::Error::from(io::ErrorKind::NotFound);
         let err = usable_certs(vec![], vec![missing]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn malformed_host_certs_are_invalid_data() {
+        let error = rustls_native_certs::Error {
+            context: "failed to read PEM from file",
+            kind: rustls_native_certs::ErrorKind::Pem(pki_types::pem::Error::NoItemsFound),
+        };
+        assert_eq!(native_certs_error(error).kind(), io::ErrorKind::InvalidData);
     }
 }

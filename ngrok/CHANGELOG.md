@@ -7,6 +7,7 @@
 - `Session::close` marks the session closed before it closes the connection, so the close can't be taken for a lost connection and start a reconnect.
 - Fix a panic when connecting with both the `aws-lc-rs` and `ring` features enabled and no process default `CryptoProvider` installed. aws-lc-rs is now used.
 - When only some of the host's root certificates can be loaded, use those and log the errors. It's an error only if none load.
+- Require rustls 0.23.46 or later, for its security fixes.
 - Update rustls-native-certs to 0.8 and drop the unmaintained `rustls-pemfile` dependency.
 
 ## 0.19.1
