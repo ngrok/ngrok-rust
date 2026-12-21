@@ -1279,19 +1279,19 @@ impl Session {
     }
 }
 
-/// The provider to use for TLS: the process default if the application has set
-/// one, otherwise the one picked by this crate's features.
+/// The process default provider. If the application hasn't installed one, this
+/// installs the one picked by this crate's features, as rustls does when it
+/// resolves the default itself.
 pub(crate) fn crypto_provider() -> Option<Arc<CryptoProvider>> {
-    if let Some(provider) = CryptoProvider::get_default() {
-        return Some(provider.clone());
+    if CryptoProvider::get_default().is_none() {
+        // An error means another thread installed one first, so use that.
+        #[cfg(feature = "aws-lc-rs")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    #[cfg(feature = "aws-lc-rs")]
-    return Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    #[allow(deprecated)]
-    return Some(Arc::new(rustls::crypto::ring::default_provider()));
-    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-    None
+    CryptoProvider::get_default().cloned()
 }
 
 fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
@@ -1305,17 +1305,14 @@ fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls
 
 /// Some host certificates may load even when others don't, so this only fails
 /// when there were errors and nothing loaded.
-fn usable_certs<E>(
+fn usable_certs(
     certs: Vec<CertificateDer<'static>>,
-    mut errors: Vec<E>,
-) -> io::Result<Vec<CertificateDer<'static>>>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
+    mut errors: Vec<io::Error>,
+) -> io::Result<Vec<CertificateDer<'static>>> {
     if certs.is_empty()
         && let Some(error) = errors.pop()
     {
-        return Err(io::Error::other(error));
+        return Err(error);
     }
     for error in errors {
         warn!(%error, "failed to load some host root certificates");
@@ -1323,11 +1320,23 @@ where
     Ok(certs)
 }
 
+/// Keep the kind of an underlying I/O error, since callers see only the kind.
+fn native_certs_error(error: rustls_native_certs::Error) -> io::Error {
+    let kind = match &error.kind {
+        rustls_native_certs::ErrorKind::Io { inner, .. } => inner.kind(),
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
+}
+
 pub(crate) fn host_certs_tls_config() -> Result<rustls::ClientConfig, &'static io::Error> {
     // The root certificate store, lazily loaded once.
     static ROOT_STORE: Lazy<Result<RootCertStore, io::Error>> = Lazy::new(|| {
         let loaded = rustls_native_certs::load_native_certs();
-        let certs = usable_certs(loaded.certs, loaded.errors)?;
+        let certs = usable_certs(
+            loaded.certs,
+            loaded.errors.into_iter().map(native_certs_error).collect(),
+        )?;
         let mut root_store = RootCertStore::empty();
         root_store.add_parsable_certificates(certs);
         Ok(root_store)
@@ -2401,6 +2410,8 @@ mod tls_test {
     #[test]
     fn default_tls_config_has_a_provider() {
         SessionBuilder::default().get_or_create_tls_config();
+        // Applications may rely on connecting having installed a default.
+        assert!(CryptoProvider::get_default().is_some());
     }
 
     #[test]
@@ -2412,7 +2423,8 @@ mod tls_test {
 
     #[test]
     fn host_certs_fail_when_nothing_loads() {
-        let err = usable_certs(vec![], vec![io::Error::other("unreadable")]).unwrap_err();
-        assert!(err.to_string().contains("unreadable"));
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        let err = usable_certs(vec![], vec![missing]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }
