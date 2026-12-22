@@ -258,4 +258,45 @@ mod test {
             assert!(buf.is_empty(), "no bytes left for a phantom next frame");
         }
     }
+
+    /// Oversized GOAWAY messages are truncated so that the whole body fits in
+    /// the length field, whichever way the frame is built.
+    #[test]
+    fn goaway_message_truncated_to_fit() {
+        const MESSAGE_MAX: usize = LENGTH_MAX as usize - 8;
+
+        for len in [0, 3, MESSAGE_MAX, MESSAGE_MAX + 1, LENGTH_MAX as usize + 1] {
+            let message = Bytes::from(vec![b'x'; len]);
+            let frame = Frame::goaway(
+                StreamID::clamp(7),
+                crate::errors::Error::Protocol,
+                message.clone(),
+            );
+            let from_body = Frame::from(Body::GoAway {
+                last_stream_id: StreamID::clamp(7),
+                error: crate::errors::Error::Protocol,
+                message,
+            });
+            // Not assert_eq, which would print the 16 MB messages.
+            assert!(frame == from_body, "constructors differ for {len} bytes");
+
+            let body_len = 8 + len.min(MESSAGE_MAX);
+            assert_eq!(*frame.header.length as usize, body_len);
+            assert_eq!(frame.body.len(), body_len);
+
+            let mut buf = bytes::BytesMut::new();
+            let mut codec = FrameCodec::default();
+            codec
+                .encode(frame.clone(), &mut buf)
+                .expect("no encode error");
+            assert_eq!(buf.len(), 8 + body_len);
+
+            let decoded = codec
+                .decode(&mut buf)
+                .expect("no decode error")
+                .expect("decoded frame");
+            assert!(frame == decoded, "round trip differs for {len} bytes");
+            assert!(buf.is_empty(), "no bytes left for a phantom next frame");
+        }
+    }
 }

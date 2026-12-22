@@ -11,6 +11,7 @@
 * `HeartbeatCtl::set_interval` now changes how often heartbeats are sent. Before, the new interval was used only for the timeout. A shorter interval brings the next heartbeat forward, a longer one applies after the heartbeat that's already due, and intervals under 1 ms, including zero, are treated as 1 ms.
 * The heartbeat responder echoes each heartbeat whole even if it arrives in pieces, and stops when the remote ends the heartbeat stream. Before, a short read was echoed padded with zeroes, and after the remote ended the stream the responder kept echoing zeroes.
 * `Heartbeat::open_typed` fails with `Error::SessionClosed` if a heartbeat is missed while it's waiting on the wrapped session.
+* The length of a GOAWAY frame counts its 8 fixed bytes (last stream ID and error code) as well as its message. Before, closing a session with a message shorter than 8 bytes, including an empty one, never sent the GOAWAY, and a longer message reached the remote with its last 8 bytes cut off.
 
 ## 0.3.0
 
