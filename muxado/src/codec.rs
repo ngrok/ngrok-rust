@@ -230,4 +230,32 @@ mod test {
 
         assert_eq!(frame, decoded);
     }
+
+    #[test]
+    fn goaway_round_trip() {
+        // The header length covers the 8 fixed body bytes (last stream id
+        // and error code) as well as the message, however short it is.
+        for message in ["", "bye", "invalid frame"] {
+            let frame = Frame::goaway(
+                StreamID::clamp(7),
+                crate::errors::Error::Protocol,
+                Bytes::from_static(message.as_bytes()),
+            );
+            assert_eq!(*frame.header.length as usize, 8 + message.len());
+
+            let mut buf = bytes::BytesMut::new();
+            let mut codec = FrameCodec::default();
+            codec
+                .encode(frame.clone(), &mut buf)
+                .expect("no encode error");
+            assert_eq!(buf.len(), 8 + 8 + message.len());
+
+            let decoded = codec
+                .decode(&mut buf)
+                .expect("no decode error")
+                .expect("decoded frame");
+            assert_eq!(frame, decoded);
+            assert!(buf.is_empty(), "no bytes left for a phantom next frame");
+        }
+    }
 }

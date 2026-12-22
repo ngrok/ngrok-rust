@@ -750,21 +750,13 @@ mod test {
         let mut remote = Framed::new(left, FrameCodec::default());
         let mut client = SessionBuilder::new(right).client().start();
 
-        // A well-formed GOAWAY with an empty message. Frame::goaway leaves
-        // the 8 fixed bytes out of the length, so build it by hand.
+        // A well-formed GOAWAY with an empty message.
         remote
-            .send(Frame {
-                header: Header {
-                    length: crate::frame::Length::clamp(8),
-                    typ: HeaderType::GoAway,
-                    ..Default::default()
-                },
-                body: Body::GoAway {
-                    last_stream_id: StreamID::clamp(0),
-                    error: Error::None,
-                    message: Default::default(),
-                },
-            })
+            .send(Frame::goaway(
+                StreamID::clamp(0),
+                Error::None,
+                Default::default(),
+            ))
             .await
             .unwrap();
 

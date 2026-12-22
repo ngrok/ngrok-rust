@@ -103,8 +103,10 @@ impl Frame {
         }
     }
     pub fn goaway(last_stream_id: StreamID, error: Error, mut message: Bytes) -> Frame {
-        let length = Length::clamp(message.len() as u32);
-        message = message.slice(..*length as usize);
+        // The length covers the whole body: the last stream id and error
+        // code (8 bytes) as well as the message.
+        message = message.slice(..cmp::min(LENGTH_MAX as usize - 8, message.len()));
+        let length = Length::clamp(8 + message.len() as u32);
         Frame {
             header: Header {
                 length,
@@ -195,7 +197,7 @@ impl Body {
     pub fn len(&self) -> usize {
         match self {
             Body::Data(bs) => bs.len(),
-            Body::GoAway { .. } => 8,
+            Body::GoAway { message, .. } => 8 + message.len(),
             Body::WndInc(_) => 4,
             Body::Rst(_) => 4,
             Body::Invalid { body, .. } => body.len(),
@@ -207,6 +209,9 @@ impl Body {
             Body::Data(bs) => *bs = bs.slice(0..cmp::min(LENGTH_MAX as usize, bs.len())),
             Body::Invalid { body, .. } => {
                 *body = body.slice(0..cmp::min(LENGTH_MAX as usize, body.len()))
+            }
+            Body::GoAway { message, .. } => {
+                *message = message.slice(0..cmp::min(LENGTH_MAX as usize - 8, message.len()))
             }
             _ => {}
         }
