@@ -617,15 +617,14 @@ fn sanitize_ua_string(s: impl AsRef<str>) -> String {
 }
 
 impl SessionBuilder {
-    /// Configures the session to authenticate with the provided authtoken. You
-    /// can [find your existing authtoken] or [create a new one] in the ngrok
-    /// dashboard.
+    /// Configures the session to authenticate with the provided credential.
+    /// Use an access token with the `tunnel:start` scope. Create one on the
+    /// [Access Tokens page] of the ngrok dashboard.
     ///
-    /// See the [authtoken parameter in the ngrok docs] for additional details.
+    /// See [access tokens in the ngrok docs] for additional details.
     ///
-    /// [find your existing authtoken]: https://dashboard.ngrok.com/get-started/your-authtoken
-    /// [create a new one]: https://dashboard.ngrok.com/tunnels/authtokens
-    /// [authtoken parameter in the ngrok docs]: https://ngrok.com/docs/ngrok-agent/config#authtoken
+    /// [Access Tokens page]: https://dashboard.ngrok.com/access-tokens
+    /// [access tokens in the ngrok docs]: https://ngrok.com/docs/iam/access-tokens
     pub fn authtoken(&mut self, authtoken: impl Into<String>) -> &mut Self {
         self.authtoken = Some(authtoken.into().into());
         self
