@@ -9,6 +9,7 @@
 - When only some of the host's root certificates can be loaded, use those and log the errors. It's an error only if none load.
 - Require rustls 0.23.46 or later, for its security fixes.
 - Update rustls-native-certs to 0.8 and drop the unmaintained `rustls-pemfile` dependency.
+- Fix `mutual_tlsca` being called more than once with PEM certificates that don't end in a newline. They were joined on one line, so the ones after the first couldn't be read.
 
 ## 0.19.1
 - Cap the wait between reconnect attempts after a session loses its connection. It starts at 50 ms and doubles up to 30 s, scaled by a random factor in [0, 1) so that sessions that drop together don't reconnect at the same moment. Before, the wait grew 50-fold per attempt with no limit: about 1 h 44 min before the fifth attempt, and a wait long enough to overflow the clock ended reconnecting for good.
