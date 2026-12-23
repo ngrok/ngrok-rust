@@ -334,6 +334,7 @@ mod test {
 
             let mutual_tls = endpoint.mutual_tls_at_edge.unwrap();
             let mut agg = CA_CERT.to_vec();
+            agg.push(b'\n');
             agg.extend(CA_CERT2.to_vec());
             assert_eq!(agg, mutual_tls.mutual_tls_ca);
         }

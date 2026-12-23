@@ -312,9 +312,53 @@ impl From<CidrRestrictions> for IpRestriction {
 impl From<&[bytes::Bytes]> for MutualTls {
     fn from(b: &[bytes::Bytes]) -> Self {
         let mut aggregated = Vec::new();
-        b.iter().for_each(|c| aggregated.extend(c));
+        for cert in b {
+            // A PEM boundary must start on its own line, so certificates
+            // without a trailing newline can't be joined as they are.
+            if aggregated.last().is_some_and(|last| *last != b'\n') {
+                aggregated.push(b'\n');
+            }
+            aggregated.extend(cert);
+        }
         MutualTls {
             mutual_tls_ca: aggregated,
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use bytes::Bytes;
+    use rustls::pki_types::{
+        CertificateDer,
+        pem::PemObject,
+    };
+
+    use super::*;
+
+    const CA_1: &str = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----";
+    const CA_2: &str = "-----BEGIN CERTIFICATE-----\nBAUG\n-----END CERTIFICATE-----";
+
+    fn parse_joined(certs: &[Bytes]) -> Vec<Vec<u8>> {
+        let mutual_tls = MutualTls::from(certs);
+        CertificateDer::pem_slice_iter(&mutual_tls.mutual_tls_ca)
+            .map(|cert| cert.expect("valid PEM").to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn mutual_tls_joins_certs_without_trailing_newline() {
+        let certs = [Bytes::from(CA_1), Bytes::from(CA_2)];
+        assert_eq!(parse_joined(&certs), [[1, 2, 3], [4, 5, 6]]);
+    }
+
+    #[test]
+    fn mutual_tls_keeps_certs_with_trailing_newline_unchanged() {
+        let certs = [
+            Bytes::from(format!("{CA_1}\n")),
+            Bytes::from(format!("{CA_2}\n")),
+        ];
+        assert_eq!(MutualTls::from(&certs[..]).mutual_tls_ca, certs.concat());
+        assert_eq!(parse_joined(&certs), [[1, 2, 3], [4, 5, 6]]);
     }
 }
