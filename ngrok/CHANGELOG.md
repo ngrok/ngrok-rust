@@ -1,4 +1,5 @@
 ## Unreleased
+- Recommend access tokens with the `tunnel:start` scope instead of authtokens in the `SessionBuilder::authtoken` docs. Pass the access token to `authtoken`, or set `NGROK_AUTHTOKEN` and call `authtoken_from_env`. Authtokens still work.
 - Close the session and reconnect when a heartbeat reply doesn't arrive within the heartbeat interval plus tolerance, or when the heartbeat stream fails. Before, a connection that stopped answering heartbeats without erroring, such as a half-open TCP connection or one dropped by a NAT, was never closed: the session sent no more heartbeats, never reconnected, and its tunnels stopped receiving connections.
 - Heartbeat tolerances under 1 second, including zero, are treated as 1 second when deciding a heartbeat was missed, so jitter alone can't close the session.
 - A heartbeat handler set with `SessionBuilder::handle_heartbeat` is now called with `None` once when a heartbeat is missed, as the session closes, rather than repeatedly while the session stays up.
