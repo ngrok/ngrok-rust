@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "muxado"
-version = "0.5.4"
+version = "0.5.5-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "ngrok"
-version = "0.19.1"
+version = "0.19.2-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
