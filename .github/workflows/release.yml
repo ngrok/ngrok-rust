@@ -23,29 +23,45 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    continue-on-error: true
+    env:
+      CRATE: ${{ inputs.crate }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/nix-dev-env
       - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          version="$(extract-crate-version ${{inputs.crate}})"
-          crate="${{inputs.crate}}"
-          tag="${crate}-v${version}"
-          echo "Checking if crate $crate version $version exists on crates.io"
-          result=$(cargo search $crate --limit 1 | grep "$version" || true)
-          if [ -n "$result" ]; then
-            echo "Crate $crate version $version already exists on crates.io, skipping publish."
-            exit 0
-          fi
-          echo "Crate version $version not found on crates.io, proceeding with publish."
-          cargo publish -p $crate --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          version="$(extract-crate-version "$CRATE")"
+          # Ask crates.io for this exact version. Searching for the crate and
+          # matching its output would also match a published prerelease of
+          # the same version (0.19.2-rc.1 for 0.19.2) and skip the publish.
+          echo "Checking if crate $CRATE version $version exists on crates.io"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A "ngrok-rust release workflow (https://github.com/ngrok/ngrok-rust)" \
+            "https://crates.io/api/v1/crates/$CRATE/$version")
+          case "$status" in
+            200)
+              echo "Crate $CRATE version $version already exists on crates.io, skipping publish."
+              exit 0
+              ;;
+            404)
+              echo "Crate $CRATE version $version not found on crates.io, proceeding with publish."
+              ;;
+            *)
+              echo "Unexpected HTTP $status from crates.io checking $CRATE $version." >&2
+              exit 1
+              ;;
+          esac
+          cargo publish -p "$CRATE"
+      # Runs only if the step above published this version or found it
+      # already published.
       - name: tag release
         run: |
-          version="$(extract-crate-version ${{inputs.crate}})"
+          version="$(extract-crate-version "$CRATE")"
           git config user.name "GitHub Action"
           git config user.email noreply@ngrok.com
-          tag="${{inputs.crate}}-v${version}"
+          tag="${CRATE}-v${version}"
           echo "Version ${version}, tag ${tag}"
           echo "Fetching all tags in the repository"
           git fetch --tags
@@ -53,6 +69,6 @@ jobs:
             echo "Tag $tag already exists, skipping tag creation."
           else
             echo "Tag $tag does not exist, pushing tag."
-            git tag -a -m "Version ${version}" $tag
-            git push --tags
+            git tag -a -m "Version ${version}" "$tag"
+            git push origin "refs/tags/$tag"
           fi
