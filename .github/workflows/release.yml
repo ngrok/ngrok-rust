@@ -21,6 +21,7 @@ jobs:
   cargo-publish:
     name: Publish and Tag
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
     env:
@@ -37,7 +38,9 @@ jobs:
           # matching its output would also match a published prerelease of
           # the same version (0.19.2-rc.1 for 0.19.2) and skip the publish.
           echo "Checking if crate $CRATE version $version exists on crates.io"
+          # --retry covers timeouts and HTTP 408, 429 and 5xx responses.
           status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --max-time 30 --retry 3 --retry-delay 5 \
             -A "ngrok-rust release workflow (https://github.com/ngrok/ngrok-rust)" \
             "https://crates.io/api/v1/crates/$CRATE/$version")
           case "$status" in
