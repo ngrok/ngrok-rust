@@ -1,4 +1,4 @@
-## Unreleased
+## 0.19.2-rc.1
 - Close the session and reconnect when a heartbeat reply doesn't arrive within the heartbeat interval plus tolerance, or when the heartbeat stream fails. Before, a connection that stopped answering heartbeats without erroring, such as a half-open TCP connection or one dropped by a NAT, was never closed: the session sent no more heartbeats, never reconnected, and its tunnels stopped receiving connections.
 - Heartbeat tolerances under 1 second, including zero, are treated as 1 second when deciding a heartbeat was missed, so jitter alone can't close the session.
 - A heartbeat handler set with `SessionBuilder::handle_heartbeat` is now called with `None` once when a heartbeat is missed, as the session closes, rather than repeatedly while the session stays up.
@@ -7,7 +7,9 @@
 - `Session::close` marks the session closed before it closes the connection, so the close can't be taken for a lost connection and start a reconnect.
 - Fix a panic when connecting with both the `aws-lc-rs` and `ring` features enabled and no process default `CryptoProvider` installed. aws-lc-rs is now used.
 - When only some of the host's root certificates can be loaded, use those and log the errors. It's an error only if none load.
+- Require muxado 0.5.5-rc.1 or later, for the heartbeat fixes above.
 - Require rustls 0.23.46 or later, for its security fixes.
+- Implement `FromStr` for `Policy`, so a policy can be parsed with `str::parse`.
 - Update rustls-native-certs to 0.8 and drop the unmaintained `rustls-pemfile` dependency.
 
 ## 0.19.1

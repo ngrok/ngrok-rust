@@ -1,4 +1,4 @@
-## Unreleased
+## 0.5.5-rc.1
 
 * Add `ShutdownHandle`, which forcibly shuts a session down: it stops the session's read and write tasks, fails its open streams and pending opens, ends `accept`, and drops the transport. Only a frame that's already being written gets a moment (250 ms) to finish. Get one from the new `Session::shutdown_handle` and `TypedSession::shutdown_handle` methods. They return `None` by default, so wrappers around a session should forward them.
 * `open` fails with `RemoteGoneAway` after the remote sends a GOAWAY. Before, it returned a stream that never sent anything, so reads and writes on it could hang.
