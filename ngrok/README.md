@@ -68,7 +68,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ngrok = {version = "0.14.0"}
+ngrok = { version = "0.19" }
 tokio = { version = "1", features = [
     "full"
 ] }
