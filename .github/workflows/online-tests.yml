@@ -82,7 +82,7 @@ jobs:
         run: cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
         if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           use_oidc: true
           files: ./lcov.info
@@ -91,7 +91,7 @@ jobs:
           name: online
       - name: Upload test results to Codecov
         if: ${{ !cancelled() && github.repository == 'ngrok/ngrok-rust' }}
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         with:
           use_oidc: true
           report_type: test_results
